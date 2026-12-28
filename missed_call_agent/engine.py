@@ -1,0 +1,601 @@
+"""The decision engine.
+
+Every incoming event (a missed call, an inbound reply, a new booking) and every
+tick of the clock goes through here. The engine decides what to say, records it
+and moves the conversation to its next state. It never talks to Twilio or
+WhatsApp directly: it hands each message to a Messenger adapter.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from typing import Protocol
+
+from .models import (
+    Appointment,
+    AppointmentStatus,
+    Channel,
+    ConversationState,
+    Customer,
+    Event,
+    EventKind,
+    Intent,
+    Outbound,
+    to_iso,
+)
+from .policy import Policy
+from .store import Store
+
+CONFIRM_WORDS = {"yes", "y", "yeah", "yep", "confirm", "confirmed", "ok", "okay", "sure"}
+RESCHEDULE_WORDS = {"reschedule", "change", "move", "later", "postpone", "another time"}
+CANCEL_WORDS = {"cancel", "cancelled", "canceled", "cant", "cannot", "no"}
+OPT_OUT_WORDS = {"stop", "unsubscribe", "opt out", "remove me", "dont message"}
+HUMAN_WORDS = {"call me", "human", "person", "speak", "talk", "help"}
+
+
+class Messenger(Protocol):
+    """Anything that can deliver a message to a customer."""
+
+    def send(self, customer: Customer, body: str) -> str:
+        """Deliver the message and return the provider's message id."""
+
+
+class ConsoleMessenger:
+    """Default adapter: prints the message instead of sending it.
+
+    Used by the demo so a buyer sees the whole conversation without any
+    provider account or paid key.
+    """
+
+    def __init__(self, echo: bool = True) -> None:
+        self.echo = echo
+        self.sent: list[tuple[str, str, str]] = []
+
+    def send(self, customer: Customer, body: str) -> str:
+        self.sent.append((customer.phone, customer.channel.value, body))
+        if self.echo:
+            print(f"    -> [{customer.channel.value}] {customer.name}: {body}")
+        return f"console-{len(self.sent)}"
+
+
+def first_name(name: str) -> str:
+    """First name for the greeting, or a neutral one for unknown numbers."""
+    name = (name or "").strip()
+    if not name or re.fullmatch(r"\+?[\d\s()-]{6,}", name):
+        return "there"
+    return name.split()[0]
+
+
+def normalise(body: str) -> str:
+    text = (body or "").strip().lower()
+    text = re.sub(r"[^a-z0-9 ]", "", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def parse_intent(body: str, state: str) -> Intent:
+    """Read a customer reply in the context of the conversation state."""
+    text = normalise(body)
+    if not text:
+        return Intent.UNKNOWN
+    if text in OPT_OUT_WORDS or any(w in text for w in ("unsubscribe", "remove me")):
+        return Intent.OPT_OUT
+    if state == ConversationState.RESCHEDULING.value and text in {"1", "2", "3", "4"}:
+        return Intent.PICK_SLOT
+    if text in {"1"}:
+        return Intent.CONFIRM
+    if text in {"2"}:
+        return Intent.RESCHEDULE
+    if text in {"3"}:
+        return Intent.CANCEL
+    if any(word == text or text.startswith(word) for word in CONFIRM_WORDS):
+        return Intent.CONFIRM
+    if any(word in text for word in RESCHEDULE_WORDS):
+        return Intent.RESCHEDULE
+    if any(word in text for word in CANCEL_WORDS):
+        return Intent.CANCEL
+    if any(word in text for word in HUMAN_WORDS):
+        return Intent.HUMAN
+    return Intent.UNKNOWN
+
+
+class Engine:
+    def __init__(
+        self,
+        store: Store,
+        policy: Policy | None = None,
+        messenger: Messenger | None = None,
+    ) -> None:
+        self.store = store
+        self.policy = policy or Policy()
+        self.messenger = messenger or ConsoleMessenger()
+
+    # ------------------------------------------------------------------ API
+    def ingest(self, event: Event) -> list[Outbound]:
+        """Handle one inbound event. Duplicate event ids are ignored."""
+        if not self.store.record_event(event):
+            return []
+        if event.kind is EventKind.MISSED_CALL:
+            return self._handle_missed_call(event)
+        if event.kind is EventKind.MESSAGE:
+            return self._handle_message(event)
+        if event.kind is EventKind.BOOKING:
+            return self._handle_booking(event)
+        return []
+
+    def tick(self, now: datetime) -> list[Outbound]:
+        """Run the time-based half: reminders, no-show recovery, follow-ups."""
+        out: list[Outbound] = []
+        out.extend(self._send_confirmations(now))
+        out.extend(self._recover_no_shows(now))
+        out.extend(self._chase_silence(now))
+        return out
+
+    def owner_summary(self) -> dict:
+        counts = self.store.count_by_intent()
+        return {
+            "messages_sent": sum(
+                n for intent, n in counts.items() if intent != "inbound"
+            ),
+            "missed_call_menus": counts.get("missed_call_menu", 0),
+            "confirmation_requests": counts.get("confirm_request", 0),
+            "confirmed": counts.get("confirm_ack", 0),
+            "rescheduled": counts.get("reschedule_ack", 0),
+            "cancelled": counts.get("cancel_ack", 0),
+            "no_show_recoveries": counts.get("no_show_recovery", 0),
+            "follow_ups": counts.get("followup_nudge", 0),
+            "opted_out": counts.get("opt_out_ack", 0),
+            "no_shows": sum(
+                1
+                for appointment in self.store.all_appointments()
+                if appointment.status is AppointmentStatus.NO_SHOW
+            ),
+        }
+
+    # ------------------------------------------------------------- handlers
+    def _handle_missed_call(self, event: Event) -> list[Outbound]:
+        customer = self._ensure_customer(event)
+        if customer is None or customer.opted_out:
+            return []
+        conversation = self.store.conversation(customer.phone)
+        if conversation["state"] == ConversationState.OPTED_OUT.value:
+            return []
+
+        appointment = self.store.next_appointment(customer.id, after=event.at)
+        if appointment and appointment.starts_at - event.at <= timedelta(days=3):
+            body = self.policy.render(
+                "missed_call_with_booking",
+                first_name=first_name(customer.name),
+                service=appointment.service,
+                when=self.policy.format_when(appointment.starts_at),
+            )
+            intent, appointment_id = "missed_call_with_booking", appointment.id
+        else:
+            body = self.policy.render(
+                "missed_call", first_name=first_name(customer.name)
+            )
+            intent, appointment_id = "missed_call_menu", None
+
+        message = self._send(customer, body, intent, event.at, appointment_id=appointment_id)
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.AWAITING_REPLY,
+            appointment_id=appointment_id,
+            last_outbound_at=message.at,
+            followups=0,
+        )
+        return [message]
+
+    def _handle_booking(self, event: Event) -> list[Outbound]:
+        """A booking created in the business's own system.
+
+        The confirmation itself is sent by tick() when the appointment comes
+        inside the reminder window, so nothing goes out at booking time.
+        """
+        customer = self._ensure_customer(event)
+        if customer is None:
+            return []
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.NEW,
+            appointment_id=None,
+            last_outbound_at=None,
+            followups=0,
+        )
+        return []
+
+    def _handle_message(self, event: Event) -> list[Outbound]:
+        customer = self._ensure_customer(event)
+        if customer is None:
+            return []
+        conversation = self.store.conversation(customer.phone)
+        self.store.record_message(
+            Outbound(
+                to_phone=customer.phone,
+                channel=customer.channel,
+                body=event.body,
+                intent="inbound",
+                at=event.at,
+                customer_id=customer.id,
+            ),
+            direction="inbound",
+        )
+
+        if conversation["state"] == ConversationState.OPTED_OUT.value:
+            return []
+
+        intent = parse_intent(event.body, conversation["state"])
+        if intent is Intent.OPT_OUT:
+            return self._opt_out(customer, event.at)
+        if intent is Intent.PICK_SLOT and conversation["slots"]:
+            return self._pick_slot(customer, conversation, event)
+        if intent is Intent.CONFIRM:
+            return self._confirm(customer, conversation, event)
+        if intent is Intent.RESCHEDULE:
+            return self._offer_slots(customer, conversation, event, reason="reschedule")
+        if intent is Intent.CANCEL:
+            return self._cancel(customer, conversation, event)
+        return self._hand_to_human(customer, event)
+
+    # ------------------------------------------------------------- actions
+    def _confirm(self, customer: Customer, conversation: dict, event: Event) -> list[Outbound]:
+        appointment = self._conversation_appointment(customer, conversation, event.at)
+        if appointment is None:
+            return self._hand_to_human(customer, event)
+        appointment.status = AppointmentStatus.CONFIRMED
+        appointment.reminder_sent_at = appointment.reminder_sent_at or event.at
+        self.store.save_appointment(appointment)
+        message = self._send(
+            customer,
+            self.policy.render(
+                "confirm_ack",
+                first_name=first_name(customer.name),
+                service=appointment.service,
+                when=self.policy.format_when(appointment.starts_at),
+            ),
+            "confirm_ack",
+            event.at,
+            appointment_id=appointment.id,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.CONFIRMED,
+            appointment_id=appointment.id,
+            last_outbound_at=message.at,
+        )
+        return [message]
+
+    def _offer_slots(
+        self, customer: Customer, conversation: dict, event: Event, reason: str
+    ) -> list[Outbound]:
+        appointment = self._conversation_appointment(customer, conversation, event.at)
+        slots = self._free_slots(event.at)
+        if not slots:
+            return self._hand_to_human(customer, event)
+        listing = ", ".join(
+            f"{index + 1}) {self.policy.format_when(slot)}" for index, slot in enumerate(slots)
+        )
+        message = self._send(
+            customer,
+            self.policy.render(
+                "reschedule_offer", first_name=first_name(customer.name), slots=listing
+            ),
+            "reschedule_offer",
+            event.at,
+            appointment_id=appointment.id if appointment else None,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.RESCHEDULING,
+            appointment_id=appointment.id if appointment else None,
+            slots=[to_iso(slot) for slot in slots],
+            last_outbound_at=message.at,
+        )
+        return [message]
+
+    def _pick_slot(self, customer: Customer, conversation: dict, event: Event) -> list[Outbound]:
+        slots = conversation["slots"]
+        try:
+            index = int(normalise(event.body)) - 1
+        except (TypeError, ValueError):
+            return self._offer_slots(customer, conversation, event, reason="reschedule")
+        if index < 0 or index >= len(slots):
+            return self._offer_slots(customer, conversation, event, reason="reschedule")
+        chosen = datetime.strptime(slots[index], "%Y-%m-%dT%H:%M:%S")
+
+        appointment = self._conversation_appointment(customer, conversation, event.at)
+        if appointment is None:
+            appointment = Appointment(
+                id=f"apt-{customer.id}-{int(chosen.timestamp())}",
+                customer_id=customer.id,
+                starts_at=chosen,
+                service="appointment",
+            )
+        appointment.starts_at = chosen
+        appointment.status = AppointmentStatus.RESCHEDULED
+        if appointment.service == "appointment":
+            appointment.service = "consultation"
+        appointment.reminder_sent_at = None
+        appointment.followups_sent = 0
+        self.store.save_appointment(appointment)
+
+        message = self._send(
+            customer,
+            self.policy.render(
+                "reschedule_ack",
+                first_name=first_name(customer.name),
+                when=self.policy.format_when(chosen),
+            ),
+            "reschedule_ack",
+            event.at,
+            appointment_id=appointment.id,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.CONFIRMED,
+            appointment_id=appointment.id,
+            slots=[],
+            last_outbound_at=message.at,
+        )
+        return [message]
+
+    def _cancel(self, customer: Customer, conversation: dict, event: Event) -> list[Outbound]:
+        """Cancel, then offer a way back in with the next open slots."""
+        appointment = self._conversation_appointment(customer, conversation, event.at)
+        messages: list[Outbound] = []
+        if appointment is not None:
+            appointment.status = AppointmentStatus.CANCELLED
+            self.store.save_appointment(appointment)
+
+        ack = self._send(
+            customer,
+            self.policy.render("cancel_ack", first_name=first_name(customer.name)),
+            "cancel_ack",
+            event.at,
+            appointment_id=appointment.id if appointment else None,
+        )
+        messages.append(ack)
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.NEW,
+            appointment_id=appointment.id if appointment else None,
+            last_outbound_at=ack.at,
+            followups=0,
+        )
+
+        slots = self._free_slots(event.at)
+        if not slots:
+            return messages
+        listing = ", ".join(
+            f"{index + 1}) {self.policy.format_when(slot)}" for index, slot in enumerate(slots)
+        )
+        offer = self._send(
+            customer,
+            self.policy.render(
+                "reschedule_offer", first_name=first_name(customer.name), slots=listing
+            ),
+            "cancellation_recovery",
+            event.at,
+            appointment_id=appointment.id if appointment else None,
+        )
+        messages.append(offer)
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.RESCHEDULING,
+            appointment_id=appointment.id if appointment else None,
+            slots=[to_iso(slot) for slot in slots],
+            last_outbound_at=offer.at,
+        )
+        return messages
+
+    def _opt_out(self, customer: Customer, at: datetime) -> list[Outbound]:
+        self.store.set_opted_out(customer.phone)
+        message = self._send(
+            customer,
+            self.policy.render("opt_out_ack"),
+            "opt_out_ack",
+            at,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.OPTED_OUT,
+            last_outbound_at=message.at,
+        )
+        return [message]
+
+    def _hand_to_human(self, customer: Customer, event: Event) -> list[Outbound]:
+        message = self._send(
+            customer,
+            self.policy.render("owner_handoff", first_name=first_name(customer.name)),
+            "owner_handoff",
+            event.at,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.AWAITING_REPLY,
+            last_outbound_at=message.at,
+        )
+        return [message]
+
+    # -------------------------------------------------------- time triggers
+    def _send_confirmations(self, now: datetime) -> list[Outbound]:
+        out: list[Outbound] = []
+        cutoff = now + timedelta(hours=self.policy.reminder_lead_hours)
+        for appointment in self.store.appointments_needing_reminder(now, cutoff):
+            customer = self.store.customer_by_id(appointment.customer_id)
+            if customer is None or customer.opted_out:
+                continue
+            message = self._send(
+                customer,
+                self.policy.render(
+                    "confirm_request",
+                    first_name=first_name(customer.name),
+                    service=appointment.service,
+                    when=self.policy.format_when(appointment.starts_at),
+                ),
+                "confirm_request",
+                now,
+                appointment_id=appointment.id,
+            )
+            appointment.reminder_sent_at = now
+            self.store.save_appointment(appointment)
+            self.store.save_conversation(
+                customer.phone,
+                ConversationState.AWAITING_REPLY,
+                appointment_id=appointment.id,
+                last_outbound_at=message.at,
+                followups=0,
+            )
+            out.append(message)
+        return out
+
+    def _recover_no_shows(self, now: datetime) -> list[Outbound]:
+        out: list[Outbound] = []
+        for appointment in self.store.appointments_due(now):
+            appointment.status = AppointmentStatus.NO_SHOW
+            self.store.save_appointment(appointment)
+            customer = self.store.customer_by_id(appointment.customer_id)
+            if customer is None or customer.opted_out:
+                continue
+            message = self._send(
+                customer,
+                self.policy.render(
+                    "recovery_offer", first_name=first_name(customer.name)
+                ),
+                "no_show_recovery",
+                now,
+                appointment_id=appointment.id,
+            )
+            self.store.save_conversation(
+                customer.phone,
+                ConversationState.AWAITING_REPLY,
+                appointment_id=None,
+                last_outbound_at=message.at,
+                followups=0,
+            )
+            out.append(message)
+        return out
+
+    def _chase_silence(self, now: datetime) -> list[Outbound]:
+        """Nudge customers who went quiet, then write them off."""
+        out: list[Outbound] = []
+        for conversation in self.store.conversations_awaiting():
+            last = conversation["last_outbound_at"]
+            if not last:
+                continue
+            last_at = datetime.strptime(last, "%Y-%m-%dT%H:%M:%S")
+            if now - last_at < timedelta(hours=self.policy.followup_delay_hours):
+                continue
+            phone = conversation["phone"]
+            customer = self.store.customer_by_phone(phone)
+            if customer is None or customer.opted_out:
+                continue
+
+            if conversation["followups"] >= self.policy.max_followups:
+                self.store.save_conversation(
+                    phone,
+                    ConversationState.LOST,
+                    appointment_id=conversation["appointment_id"],
+                    last_outbound_at=last_at,
+                    followups=conversation["followups"],
+                )
+                continue
+
+            appointment = (
+                self.store.appointment(conversation["appointment_id"])
+                if conversation["appointment_id"]
+                else None
+            )
+            if appointment and appointment.is_open:
+                body = self.policy.render(
+                    "followup_nudge",
+                    first_name=first_name(customer.name),
+                    service=appointment.service,
+                    when=self.policy.format_when(appointment.starts_at),
+                )
+                intent = "followup_nudge"
+            else:
+                body = self.policy.render(
+                    "recovery_offer", first_name=first_name(customer.name)
+                )
+                intent = "recovery_offer"
+
+            message = self._send(
+                customer,
+                body,
+                intent,
+                now,
+                appointment_id=appointment.id if appointment else None,
+            )
+            self.store.save_conversation(
+                phone,
+                ConversationState(conversation["state"]),
+                appointment_id=conversation["appointment_id"],
+                slots=conversation["slots"],
+                last_outbound_at=message.at,
+                followups=conversation["followups"] + 1,
+            )
+            out.append(message)
+        return out
+
+    # -------------------------------------------------------------- helpers
+    def _ensure_customer(self, event: Event) -> Customer | None:
+        existing = self.store.customer_by_phone(event.phone)
+        if existing is not None:
+            return existing
+        customer = Customer(
+            id=f"cus-{abs(hash(event.phone)) % 10_000_000}",
+            name=event.customer_name or event.phone,
+            phone=event.phone,
+            channel=Channel.WHATSAPP if event.customer_name else Channel.SMS,
+        )
+        return self.store.upsert_customer(customer)
+
+    def _conversation_appointment(
+        self, customer: Customer, conversation: dict, at: datetime
+    ) -> Appointment | None:
+        if conversation.get("appointment_id"):
+            appointment = self.store.appointment(conversation["appointment_id"])
+            if appointment is not None:
+                return appointment
+        return self.store.next_appointment(customer.id, after=at)
+
+    def _free_slots(self, now: datetime) -> list[datetime]:
+        """The next few open slots, skipping everything already booked."""
+        taken: set[datetime] = set()
+        slots: list[datetime] = []
+        day = now.date()
+        for _ in range(14):
+            day = day + timedelta(days=1)
+            booked = self.store.appointments_between(
+                datetime(day.year, day.month, day.day),
+                datetime(day.year, day.month, day.day) + timedelta(days=1),
+            )
+            taken = {appointment.starts_at for appointment in booked}
+            for slot in self.policy.slots_on(day, taken):
+                slots.append(slot)
+                if len(slots) >= self.policy.slots_to_offer:
+                    return slots
+        return slots
+
+    def _send(
+        self,
+        customer: Customer,
+        body: str,
+        intent: str,
+        at: datetime,
+        appointment_id: str | None = None,
+    ) -> Outbound:
+        send_at = self.policy.next_sendable(at)
+        provider_id = self.messenger.send(customer, body)
+        message = Outbound(
+            to_phone=customer.phone,
+            channel=customer.channel,
+            body=body,
+            intent=intent,
+            at=send_at,
+            customer_id=customer.id,
+            appointment_id=appointment_id,
+            provider_id=provider_id,
+        )
+        self.store.record_message(message)
+        return message
