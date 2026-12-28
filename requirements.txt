@@ -1,7 +1,5 @@
-# No third-party packages are needed. The demo, the tests and the webhook
-# server all run on the Python 3.10+ standard library.
+# The agent, the demo and the tests run on the Python 3.10+ standard library.
+# Nothing here is required.
 #
-# The Twilio and WhatsApp adapters use urllib from the standard library too.
-# If you would rather use the official SDKs, add them here:
-# twilio>=9.0
-# requests>=2.31
+# Postgres deployments need the driver as well:
+#   pip install "psycopg[binary]>=3.1"

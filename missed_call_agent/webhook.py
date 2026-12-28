@@ -1,151 +1,188 @@
-"""HTTP entry point for Twilio and WhatsApp webhooks.
+"""HTTP entry point.
 
-Run it behind a public URL (ngrok, Fly, a VPS) and point the provider's webhook
-at it:
+    GET  /health                     liveness
+    GET  /dashboard                  the owner's read-only page
+    GET  /webhooks/twilio/voice      Twilio answers a call: returns TwiML
+    POST /webhooks/twilio/voice      Twilio reports how the call ended
+    POST /webhooks/twilio/sms        an inbound text
+    GET  /webhooks/whatsapp          Meta's verification handshake
+    POST /webhooks/whatsapp          inbound WhatsApp messages
 
-    POST /webhooks/twilio/voice   Twilio voice status callback (missed calls)
-    POST /webhooks/twilio/sms     Twilio inbound SMS
-    POST /webhooks/whatsapp       WhatsApp Cloud API inbound messages
-    GET  /health                  liveness check
-
-Signature checks are on when the provider secrets are set, off otherwise so the
-demo and local testing work without them.
+Every inbound event carries the provider's own id and the store refuses a
+duplicate, so a retried webhook cannot send a second message to a customer.
 """
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import os
 import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .adapters.twilio import TwilioVoice
+from .adapters.whatsapp import WhatsAppCloud
+from .config import Config
+from .dashboard import render as render_dashboard
 from .engine import Engine
-from .models import Channel, Event, EventKind
-from .policy import Policy
-from .store import Store
-
-
-def twilio_signature_is_valid(url: str, params: dict, auth_token: str, signature: str) -> bool:
-    """Twilio signs url + sorted params with HMAC-SHA1."""
-    payload = url + "".join(f"{key}{params[key]}" for key in sorted(params))
-    digest = hmac.new(auth_token.encode(), payload.encode(), hashlib.sha1).digest()
-    return hmac.compare_digest(base64.b64encode(digest).decode(), signature or "")
+from .models import Event, EventKind
 
 
 class WebhookApp:
-    def __init__(self, engine: Engine, policy: Policy | None = None) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        config: Config | None = None,
+        voice: TwilioVoice | None = None,
+        whatsapp: WhatsAppCloud | None = None,
+    ) -> None:
         self.engine = engine
-        self.policy = policy or engine.policy
+        self.config = config or Config()
+        self.voice = voice or TwilioVoice(self.config.business_name)
+        self.whatsapp = whatsapp
 
-    # -- payload translation ------------------------------------------------
-    def from_twilio_voice(self, form: dict) -> Event | None:
-        status = (form.get("CallStatus") or "").lower()
-        if status not in {"no-answer", "busy", "failed", "canceled"}:
-            return None
-        phone = form.get("From", "")
-        return Event(
-            id=f"call-{form.get('CallSid', phone + str(datetime.now().timestamp()))}",
-            kind=EventKind.MISSED_CALL,
-            phone=phone,
-            at=datetime.now(),
-            customer_name=form.get("CallerName", ""),
-        )
+    # -- helpers ------------------------------------------------------------
+    def twilio_signature_ok(self, url: str, form: dict, signature: str) -> bool:
+        token = self.config.twilio.get("auth_token", "")
+        if not token:
+            # No token configured means this is a local run with no Twilio account.
+            return True
+        return TwilioVoice.signature_is_valid(url, form, token, signature)
 
-    def from_twilio_sms(self, form: dict) -> Event | None:
+    def handle_voice_status(self, form: dict) -> int:
+        event = TwilioVoice.parse_status_callback(form, now=datetime.now())
+        if event is None:
+            return 0
+        return len(self.engine.ingest(event))
+
+    def handle_sms(self, form: dict) -> int:
         body = form.get("Body", "")
         phone = form.get("From", "")
         if not (body and phone):
-            return None
-        return Event(
-            id=f"sms-{form.get('MessageSid', phone + str(datetime.now().timestamp()))}",
+            return 0
+        event = Event(
+            id=f"sms-{form.get('MessageSid', phone)}",
             kind=EventKind.MESSAGE,
             phone=phone,
             at=datetime.now(),
             body=body,
         )
+        return len(self.engine.ingest(event))
 
-    def from_whatsapp(self, payload: dict) -> list[Event]:
-        events: list[Event] = []
-        for entry in payload.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                for message in value.get("messages", []):
-                    if message.get("type") != "text":
-                        continue
-                    events.append(
-                        Event(
-                            id=f"wa-{message.get('id', '')}",
-                            kind=EventKind.MESSAGE,
-                            phone=message.get("from", ""),
-                            at=datetime.now(),
-                            body=message.get("text", {}).get("body", ""),
-                        )
-                    )
-        return events
+    def engine_event_kind(self):
+        from .models import Event, EventKind
+
+        return EventKind.MESSAGE
+
+    def handle_whatsapp(self, payload: dict) -> int:
+        handled = 0
+        for event in WhatsAppCloud.parse_webhook(payload, now=datetime.now()):
+            handled += len(self.engine.ingest(event))
+        return handled
+
+    def dashboard_html(self) -> str:
+        data = self.engine.store.dashboard_data(datetime.now())
+        return render_dashboard(data, self.config.business_name, datetime.now())
 
 
 def make_handler(app: WebhookApp):
-    twilio_token = os.environ.get("TWILIO_AUTH_TOKEN", "")
-
     class Handler(BaseHTTPRequestHandler):
-        server_version = "MissedCallAgent/0.3"
+        server_version = "MissedCallAgent/0.4"
 
-        def _reply(self, status: int, payload: dict) -> None:
-            body = json.dumps(payload).encode()
+        def _send(self, status: int, body: str, content_type: str = "application/json") -> None:
+            payload = body.encode()
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(payload)
 
-        def do_GET(self) -> None:  # noqa: N802 (http.server naming)
-            if self.path == "/health":
-                self._reply(200, {"ok": True})
-            else:
-                self._reply(404, {"error": "not found"})
+        def _json(self, status: int, payload: dict) -> None:
+            self._send(status, json.dumps(payload))
+
+        def _authorised_dashboard(self) -> bool:
+            token = app.config.dashboard_token
+            if not token:
+                return True
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            return query.get("token", [""])[0] == token
+
+        def do_GET(self) -> None:  # noqa: N802 - http.server naming
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/health":
+                self._json(200, {"ok": True})
+                return
+            if path == "/dashboard":
+                if not self._authorised_dashboard():
+                    self._json(403, {"error": "dashboard token required"})
+                    return
+                self._send(200, app.dashboard_html(), "text/html; charset=utf-8")
+                return
+            if path == "/webhooks/twilio/voice":
+                self._send(200, app.voice.twiml_greeting(), "application/xml")
+                return
+            if path == "/webhooks/whatsapp":
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                challenge = None
+                if app.whatsapp is not None:
+                    challenge = app.whatsapp.verify_challenge(
+                        query.get("hub.mode", [""])[0],
+                        query.get("hub.verify_token", [""])[0],
+                        query.get("hub.challenge", [""])[0],
+                    )
+                if challenge is None:
+                    self._json(403, {"error": "verification failed"})
+                else:
+                    self._send(200, challenge, "text/plain")
+                return
+            self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode("utf-8", "replace")
-            content_type = self.headers.get("Content-Type", "")
 
-            if self.path == "/webhooks/whatsapp":
-                events = app.from_whatsapp(json.loads(raw or "{}"))
-                for event in events:
-                    app.engine.ingest(event)
-                self._reply(200, {"handled": len(events)})
+            if path == "/webhooks/whatsapp":
+                handled = app.handle_whatsapp(json.loads(raw or "{}"))
+                self._json(200, {"handled": handled})
                 return
 
             form = dict(urllib.parse.parse_qsl(raw))
-            if twilio_token:
-                signature = self.headers.get("X-Twilio-Signature", "")
-                url = f"https://{self.headers.get('Host', '')}{self.path}"
-                if not twilio_signature_is_valid(url, form, twilio_token, signature):
-                    self._reply(403, {"error": "bad signature"})
-                    return
-
-            if self.path == "/webhooks/twilio/voice":
-                event = app.from_twilio_voice(form)
-            elif self.path == "/webhooks/twilio/sms":
-                event = app.from_twilio_sms(form)
-            else:
-                self._reply(404, {"error": "not found"})
+            host = self.headers.get("Host", "")
+            signature = self.headers.get("X-Twilio-Signature", "")
+            url = f"https://{host}{path}"
+            if not app.twilio_signature_ok(url, form, signature):
+                self._json(403, {"error": "bad signature"})
                 return
 
-            sent = app.engine.ingest(event) if event else []
-            self._reply(200, {"handled": 1 if event else 0, "sent": len(sent)})
+            if path == "/webhooks/twilio/voice":
+                self._json(200, {"sent": app.handle_voice_status(form)})
+                return
+            if path == "/webhooks/twilio/sms":
+                self._json(200, {"sent": app.handle_sms(form)})
+                return
+            self._json(404, {"error": "not found"})
 
-        def log_message(self, fmt: str, *args) -> None:  # keep stdout clean
+        def log_message(self, fmt: str, *args) -> None:
             return
 
     return Handler
 
 
-def serve(engine: Engine, host: str = "0.0.0.0", port: int = 8080) -> None:
-    app = WebhookApp(engine)
-    server = ThreadingHTTPServer((host, port), make_handler(app))
-    print(f"listening on http://{host}:{port}  (GET /health for a liveness check)")
+def serve(engine: Engine, config: Config | None = None) -> None:
+    config = config or Config()
+    whatsapp = None
+    if config.messaging == "whatsapp":
+        from .adapters.whatsapp import WhatsAppCloud
+
+        whatsapp = WhatsAppCloud(
+            config.whatsapp.get("token", ""),
+            config.whatsapp.get("phone_number_id", ""),
+            config.whatsapp.get("verify_token", ""),
+        )
+    app = WebhookApp(engine, config, whatsapp=whatsapp)
+    server = ThreadingHTTPServer((config.host, config.port), make_handler(app))
+    print(
+        f"listening on http://{config.host}:{config.port} "
+        f"(/health, /dashboard, /webhooks/twilio/voice, /webhooks/twilio/sms, /webhooks/whatsapp)"
+    )
     server.serve_forever()

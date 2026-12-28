@@ -1,0 +1,73 @@
+# One command brings the agent up: docker compose up -d --build
+#
+# Default is SQLite on a named volume, which is what a single clinic needs.
+# For Postgres, uncomment the db service and the DATABASE_URL override below, and
+# build with the postgres driver:
+#   docker compose build --build-arg INSTALL_POSTGRES=1
+services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_POSTGRES: "0"
+    ports:
+      - "8080:8080"
+    environment:
+      BUSINESS_NAME: ${BUSINESS_NAME:-Riverside Dental}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///data/agent.db}
+      MESSAGING_CHANNEL: ${MESSAGING_CHANNEL:-console}
+      CALENDAR: ${CALENDAR:-local}
+      DASHBOARD_TOKEN: ${DASHBOARD_TOKEN:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      WHATSAPP_TOKEN: ${WHATSAPP_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN:-}
+      GOOGLE_CALENDAR_ID: ${GOOGLE_CALENDAR_ID:-primary}
+    volumes:
+      - agent-data:/app/data
+    restart: unless-stopped
+
+  # Runs the clock half every minute: reminders, no-shows, follow-ups, retries.
+  worker:
+    build:
+      context: .
+      args:
+        INSTALL_POSTGRES: "0"
+    environment:
+      BUSINESS_NAME: ${BUSINESS_NAME:-Riverside Dental}
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///data/agent.db}
+      MESSAGING_CHANNEL: ${MESSAGING_CHANNEL:-console}
+      CALENDAR: ${CALENDAR:-local}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      WHATSAPP_TOKEN: ${WHATSAPP_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+    command: >
+      sh -c "while true; do
+        python -m missed_call_agent.cli tick || true;
+        python -m missed_call_agent.cli drain || true;
+        sleep 60;
+      done"
+    volumes:
+      - agent-data:/app/data
+    restart: unless-stopped
+
+  # db:
+  #   image: postgres:16-alpine
+  #   environment:
+  #     POSTGRES_DB: agent
+  #     POSTGRES_USER: agent
+  #     POSTGRES_PASSWORD: change-me
+  #   volumes:
+  #     - pg-data:/var/lib/postgresql/data
+  #   restart: unless-stopped
+
+volumes:
+  agent-data:
+  # pg-data:

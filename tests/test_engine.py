@@ -260,3 +260,134 @@ class ClockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CalendarSyncTests(unittest.TestCase):
+    """The engine keeps the business calendar in step with the booking."""
+
+    class RecordingCalendar:
+        name = "recording"
+
+        def __init__(self) -> None:
+            self.created: list[str] = []
+            self.updated: list[str] = []
+            self.cancelled: list[str] = []
+            self.busy: list[tuple[datetime, datetime]] = []
+
+        def busy_between(self, start, end):
+            return [slot for slot in self.busy if start <= slot[0] < end]
+
+        def create_event(self, appointment, customer):
+            self.created.append(appointment.id)
+            return "gcal-new"
+
+        def update_event(self, appointment, customer):
+            self.updated.append(appointment.id)
+            return appointment.external_event_id or "gcal-updated"
+
+        def cancel_event(self, appointment, customer):
+            self.cancelled.append(appointment.id)
+
+    def test_confirming_creates_the_calendar_event(self) -> None:
+        store = Store(":memory:")
+        messenger = ConsoleMessenger(echo=False)
+        calendar = self.RecordingCalendar()
+        engine = Engine(store, Policy(), messenger, calendar=calendar)
+        customer = add_customer(store)
+        add_appointment(store, customer, NOW + timedelta(days=1))
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        engine.ingest(
+            Event(id="ev-2", kind=EventKind.MESSAGE, phone=customer.phone,
+                  at=NOW + timedelta(minutes=5), body="yes")
+        )
+        self.assertEqual(calendar.created, ["apt-1"])
+        self.assertEqual(store.appointment("apt-1").external_event_id, "gcal-new")
+
+    def test_rescheduling_updates_the_calendar_event(self) -> None:
+        store = Store(":memory:")
+        calendar = self.RecordingCalendar()
+        engine = Engine(store, Policy(), ConsoleMessenger(echo=False), calendar=calendar)
+        customer = add_customer(store)
+        appointment = add_appointment(store, customer, NOW + timedelta(days=1))
+        appointment.external_event_id = "gcal-existing"
+        store.save_appointment(appointment)
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        engine.ingest(Event(id="ev-2", kind=EventKind.MESSAGE, phone=customer.phone,
+                            at=NOW + timedelta(minutes=5), body="2"))
+        engine.ingest(Event(id="ev-3", kind=EventKind.MESSAGE, phone=customer.phone,
+                            at=NOW + timedelta(minutes=6), body="1"))
+        self.assertEqual(calendar.updated, ["apt-1"])
+
+    def test_cancelling_removes_the_calendar_event(self) -> None:
+        store = Store(":memory:")
+        calendar = self.RecordingCalendar()
+        engine = Engine(store, Policy(), ConsoleMessenger(echo=False), calendar=calendar)
+        customer = add_customer(store)
+        add_appointment(store, customer, NOW + timedelta(days=1))
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        engine.ingest(Event(id="ev-2", kind=EventKind.MESSAGE, phone=customer.phone,
+                            at=NOW + timedelta(minutes=5), body="3"))
+        self.assertEqual(calendar.cancelled, ["apt-1"])
+
+    def test_offered_slots_skip_what_the_calendar_says_is_busy(self) -> None:
+        store = Store(":memory:")
+        calendar = self.RecordingCalendar()
+        engine = Engine(store, Policy(), ConsoleMessenger(echo=False), calendar=calendar)
+        customer = add_customer(store)
+        add_appointment(store, customer, NOW + timedelta(days=1))
+
+        # The diary already has the 10:00 slot taken by someone else.
+        calendar.busy = [(datetime(2026, 12, 30, 10, 0), datetime(2026, 12, 30, 10, 45))]
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        offer = engine.ingest(Event(id="ev-2", kind=EventKind.MESSAGE, phone=customer.phone,
+                                    at=NOW + timedelta(minutes=5), body="2"))
+        self.assertNotIn("1) Wed 30 Dec, 10:00 AM", offer[0].body)
+        self.assertIn("1) Wed 30 Dec, 10:45 AM", offer[0].body)
+
+    def test_a_broken_calendar_does_not_stop_the_confirmation(self) -> None:
+        class BrokenCalendar(self.RecordingCalendar):
+            def create_event(self, appointment, customer):
+                raise RuntimeError("google is down")
+
+        store = Store(":memory:")
+        engine = Engine(store, Policy(), ConsoleMessenger(echo=False), calendar=BrokenCalendar())
+        customer = add_customer(store)
+        add_appointment(store, customer, NOW + timedelta(days=1))
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        sent = engine.ingest(Event(id="ev-2", kind=EventKind.MESSAGE, phone=customer.phone,
+                                   at=NOW + timedelta(minutes=5), body="yes"))
+        self.assertEqual(sent[0].intent, "confirm_ack")
+        self.assertIs(store.appointment("apt-1").status, AppointmentStatus.CONFIRMED)
+
+
+class DeliveryIntegrationTests(unittest.TestCase):
+    """A provider failure leaves the message queued, not lost."""
+
+    class FailingMessenger:
+        def send(self, customer, body):
+            from missed_call_agent.adapters.base import MessengerError
+
+            raise MessengerError("twilio is down")
+
+    def test_a_failed_send_is_recorded_and_retried(self) -> None:
+        from missed_call_agent.delivery import DeliveryService
+
+        store = Store(":memory:")
+        messenger = self.FailingMessenger()
+        delivery = DeliveryService(store, messenger, base_delay_seconds=60, max_attempts=3)
+        engine = Engine(store, Policy(), messenger, delivery=delivery)
+        customer = add_customer(store)
+
+        engine.ingest(Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=NOW))
+        row = store.messages()[-1]
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempts"], 1)
+
+        results = delivery.drain(NOW + timedelta(minutes=5))
+        self.assertEqual(results["retry"], 1)
+        self.assertEqual(store.messages()[-1]["attempts"], 2)

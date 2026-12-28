@@ -1,22 +1,35 @@
 """Command line entry point.
 
-    python -m missed_call_agent.cli demo     run a scripted day, no keys needed
-    python -m missed_call_agent.cli serve    run the webhook server
+    python3 -m missed_call_agent.cli demo         a scripted day, no keys needed
+    python3 -m missed_call_agent.cli serve        the webhook server and dashboard
+    python3 -m missed_call_agent.cli tick         reminders, no-shows, follow-ups
+    python3 -m missed_call_agent.cli drain        retry failed sends
+    python3 -m missed_call_agent.cli migrate      apply schema migrations
+    python3 -m missed_call_agent.cli google-auth  get a Google refresh token
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from .adapters import build_messenger
-from .engine import ConsoleMessenger, Engine, first_name
+from .adapters.console import ConsoleMessenger
+from .adapters.registry import build_messenger
+from .calendar.local import LocalCalendar
+from .calendar.registry import build_calendar
+from .config import Config
+from .delivery import DeliveryService
+from .engine import Engine
 from .models import Appointment, AppointmentStatus, Channel, Customer, Event, EventKind
 from .policy import Policy
-from .store import Store
+from .store import make_store
 
-SAMPLE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "sample_data", "clinic_day.json")
+SAMPLE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "sample_data",
+    "clinic_day.json",
+)
 
 
 def load_sample(path: str = SAMPLE) -> dict:
@@ -24,7 +37,7 @@ def load_sample(path: str = SAMPLE) -> dict:
         return json.load(handle)
 
 
-def seed(store: Store, data: dict) -> None:
+def seed(store, data: dict) -> None:
     for person in data["customers"]:
         store.upsert_customer(
             Customer(
@@ -46,25 +59,40 @@ def seed(store: Store, data: dict) -> None:
         )
 
 
+def policy_from(data: dict) -> Policy:
+    business = data["business"]
+    return Policy(
+        business_name=business["name"],
+        reminder_lead_hours=business.get("reminder_lead_hours", 24),
+        followup_delay_hours=business.get("followup_delay_hours", 3),
+        max_followups=business.get("max_followups", 2),
+        open_hour=business.get("open_hour", 10),
+        close_hour=business.get("close_hour", 18),
+    )
+
+
 def run_demo(path: str = SAMPLE) -> None:
     data = load_sample(path)
-    policy = Policy(
-        business_name=data["business"]["name"],
-        reminder_lead_hours=data["business"].get("reminder_lead_hours", 24),
-        followup_delay_hours=data["business"].get("followup_delay_hours", 3),
-        max_followups=data["business"].get("max_followups", 2),
-        open_hour=data["business"].get("open_hour", 10),
-        close_hour=data["business"].get("close_hour", 18),
-    )
-    store = Store(":memory:")
+    policy = policy_from(data)
+    store = make_store("sqlite:///:memory:")
     seed(store, data)
-    engine = Engine(store, policy, ConsoleMessenger(echo=False))
+    engine = Engine(
+        store,
+        policy,
+        ConsoleMessenger(echo=False),
+        calendar=LocalCalendar(store, slot_minutes=policy.slot_minutes),
+    )
 
     print("=" * 78)
     print(f"{policy.business_name} - one day of the agent, no provider keys")
     print("=" * 78)
 
-    timeline: list[tuple[datetime, str, str]] = []
+    def show(messages) -> None:
+        for message in messages:
+            customer = store.customer_by_phone(message.to_phone)
+            name = customer.name if customer else message.to_phone
+            print(f"    -> [{message.channel.value}] {name}: {message.body}")
+
     for item in data["events"]:
         event = Event(
             id=item["id"],
@@ -77,28 +105,17 @@ def run_demo(path: str = SAMPLE) -> None:
         print(f"\n{event.at:%H:%M}  {event.kind.value:<12} {item.get('label', event.phone)}")
         if event.body:
             print(f"    <- [inbound] {event.body}")
-        for message in engine.ingest(event):
-            customer = store.customer_by_phone(message.to_phone)
-            name = customer.name if customer else message.to_phone
-            print(f"    -> [{message.channel.value}] {name}: {message.body}")
-            timeline.append((message.at, name, message.body))
+        show(engine.ingest(event))
         scheduled = engine.tick(event.at)
         if scheduled:
             print("    -- scheduled checks --")
-        for message in scheduled:
-            customer = store.customer_by_phone(message.to_phone)
-            name = customer.name if customer else message.to_phone
-            print(f"    -> [{message.channel.value}] {name}: {message.body}")
-            timeline.append((message.at, name, message.body))
+        show(scheduled)
 
-    final = data["business"].get("demo_end")
-    if final:
-        end = datetime.fromisoformat(final)
-        print(f"\n{end:%H:%M}  clock tick - reminders, no-shows, follow-ups")
-        for message in engine.tick(end):
-            customer = store.customer_by_phone(message.to_phone)
-            name = customer.name if customer else message.to_phone
-            print(f"    -> [{message.channel.value}] {name}: {message.body}")
+    end = data["business"].get("demo_end")
+    if end:
+        moment = datetime.fromisoformat(end)
+        print(f"\n{moment:%H:%M}  clock tick - reminders, no-shows, follow-ups")
+        show(engine.tick(moment))
 
     print("\n" + "=" * 78)
     print("Owner summary")
@@ -107,13 +124,35 @@ def run_demo(path: str = SAMPLE) -> None:
         print(f"  {key.replace('_', ' '):<22} {value}")
 
     print("\nAppointments after the day:")
-    for appointment in sorted(store.all_appointments(), key=lambda item: item.starts_at):
+    for appointment in store.all_appointments():
         customer = store.customer_by_id(appointment.customer_id)
         print(
             f"  {appointment.starts_at:%a %d %b %H:%M}  "
             f"{(customer.name if customer else appointment.customer_id):<14} "
             f"{appointment.service:<22} {appointment.status.value}"
         )
+
+
+def build_service(config: Config) -> Engine:
+    store = make_store(config.database_url)
+    policy = Policy(
+        business_name=config.business_name,
+        reminder_lead_hours=config.reminder_lead_hours,
+        followup_delay_hours=config.followup_delay_hours,
+        max_followups=config.max_followups,
+        open_hour=config.open_hour,
+        close_hour=config.close_hour,
+        quiet_hours=(config.quiet_hours_start, config.quiet_hours_end),
+    )
+    messenger = build_messenger(config)
+    calendar = build_calendar(config, store, slot_minutes=policy.slot_minutes)
+    delivery = DeliveryService(
+        store,
+        messenger,
+        base_delay_seconds=config.retry_base_delay_seconds,
+        max_attempts=config.retry_max_attempts,
+    )
+    return Engine(store, policy, messenger, delivery=delivery, calendar=calendar)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -123,35 +162,73 @@ def main(argv: list[str] | None = None) -> int:
     demo = sub.add_parser("demo", help="run the scripted day against sample data")
     demo.add_argument("--data", default=SAMPLE)
 
-    tick_cmd = sub.add_parser("tick", help="run reminders, no-shows and follow-ups once")
-    tick_cmd.add_argument("--db", default="agent.db")
-    tick_cmd.add_argument("--channel", default="console")
-    tick_cmd.add_argument("--now", default=None, help="ISO timestamp, defaults to the current time")
+    sub.add_parser("serve", help="run the webhook server and the dashboard")
+    sub.add_parser("tick", help="run reminders, no-shows and follow-ups once")
+    sub.add_parser("drain", help="retry failed sends")
+    sub.add_parser("migrate", help="apply schema migrations")
+    sub.add_parser("config-check", help="print what is missing from the environment")
 
-    serve_cmd = sub.add_parser("serve", help="run the webhook server")
-    serve_cmd.add_argument("--host", default="0.0.0.0")
-    serve_cmd.add_argument("--port", type=int, default=8080)
-    serve_cmd.add_argument("--db", default="agent.db")
-    serve_cmd.add_argument("--channel", default="console", help="console, twilio or whatsapp")
+    auth = sub.add_parser("google-auth", help="get a Google refresh token")
+    auth.add_argument("--redirect-uri", default="http://localhost:8080/oauth2callback")
+    auth.add_argument("--code", default="", help="the code Google showed after you approved")
 
     args = parser.parse_args(argv)
+
     if args.command == "demo":
         run_demo(args.data)
         return 0
 
+    config = Config.from_env()
+
+    if args.command == "config-check":
+        problems = config.validate()
+        if problems:
+            for problem in problems:
+                print(f"missing: {problem}")
+            return 1
+        print("configuration looks complete for", config.messaging, "and", config.calendar)
+        return 0
+
+    if args.command == "google-auth":
+        from .calendar.oauth import authorization_url, exchange_code
+
+        if not args.code:
+            print("Open this URL, approve access, then run the command again with --code:")
+            print(
+                authorization_url(
+                    config.google.get("client_id", ""), args.redirect_uri
+                )
+            )
+            return 0
+        data = exchange_code(
+            config.google.get("client_id", ""),
+            config.google.get("client_secret", ""),
+            args.code,
+            args.redirect_uri,
+        )
+        print("Put this in GOOGLE_REFRESH_TOKEN:")
+        print(data["refresh_token"])
+        return 0
+
+    engine = build_service(config)
+
+    if args.command == "migrate":
+        print("schema is up to date")
+        return 0
+
     if args.command == "tick":
-        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
-        store = Store(args.db)
-        engine = Engine(store, Policy(), build_messenger(args.channel))
-        sent = engine.tick(now)
-        print(f"{len(sent)} message(s) sent at {now:%Y-%m-%d %H:%M}")
+        sent = engine.tick(datetime.now())
+        print(f"{len(sent)} message(s) sent")
+        return 0
+
+    if args.command == "drain":
+        results = engine.delivery.drain(datetime.now())
+        print(json.dumps(results))
         return 0
 
     from .webhook import serve
 
-    store = Store(args.db)
-    engine = Engine(store, Policy(), build_messenger(args.channel))
-    serve(engine, args.host, args.port)
+    serve(engine, config)
     return 0
 
 

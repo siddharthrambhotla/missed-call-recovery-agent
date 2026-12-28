@@ -8,6 +8,7 @@ WhatsApp directly: it hands each message to a Messenger adapter.
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -23,8 +24,11 @@ from .models import (
     Outbound,
     to_iso,
 )
+from .calendar.base import CalendarAdapter
+from .calendar.local import LocalCalendar
+from .delivery import DeliveryService
 from .policy import Policy
-from .store import Store
+from .store import BaseStore
 
 CONFIRM_WORDS = {"yes", "y", "yeah", "yep", "confirm", "confirmed", "ok", "okay", "sure"}
 RESCHEDULE_WORDS = {"reschedule", "change", "move", "later", "postpone", "another time"}
@@ -38,24 +42,6 @@ class Messenger(Protocol):
 
     def send(self, customer: Customer, body: str) -> str:
         """Deliver the message and return the provider's message id."""
-
-
-class ConsoleMessenger:
-    """Default adapter: prints the message instead of sending it.
-
-    Used by the demo so a buyer sees the whole conversation without any
-    provider account or paid key.
-    """
-
-    def __init__(self, echo: bool = True) -> None:
-        self.echo = echo
-        self.sent: list[tuple[str, str, str]] = []
-
-    def send(self, customer: Customer, body: str) -> str:
-        self.sent.append((customer.phone, customer.channel.value, body))
-        if self.echo:
-            print(f"    -> [{customer.channel.value}] {customer.name}: {body}")
-        return f"console-{len(self.sent)}"
 
 
 def first_name(name: str) -> str:
@@ -101,13 +87,21 @@ def parse_intent(body: str, state: str) -> Intent:
 class Engine:
     def __init__(
         self,
-        store: Store,
+        store: BaseStore,
         policy: Policy | None = None,
         messenger: Messenger | None = None,
+        delivery: DeliveryService | None = None,
+        calendar: CalendarAdapter | None = None,
     ) -> None:
+        from .adapters.console import ConsoleMessenger
+
         self.store = store
         self.policy = policy or Policy()
         self.messenger = messenger or ConsoleMessenger()
+        self.delivery = delivery or DeliveryService(
+            store, self.messenger, base_delay_seconds=60, max_attempts=5
+        )
+        self.calendar = calendar or LocalCalendar(store, slot_minutes=self.policy.slot_minutes)
 
     # ------------------------------------------------------------------ API
     def ingest(self, event: Event) -> list[Outbound]:
@@ -208,7 +202,7 @@ class Engine:
         if customer is None:
             return []
         conversation = self.store.conversation(customer.phone)
-        self.store.record_message(
+        self.store.queue_message(
             Outbound(
                 to_phone=customer.phone,
                 channel=customer.channel,
@@ -244,6 +238,9 @@ class Engine:
         appointment.status = AppointmentStatus.CONFIRMED
         appointment.reminder_sent_at = appointment.reminder_sent_at or event.at
         self.store.save_appointment(appointment)
+        self._sync_calendar(
+            appointment, customer, "update" if appointment.external_event_id else "create"
+        )
         message = self._send(
             customer,
             self.policy.render(
@@ -317,6 +314,9 @@ class Engine:
         appointment.reminder_sent_at = None
         appointment.followups_sent = 0
         self.store.save_appointment(appointment)
+        self._sync_calendar(
+            appointment, customer, "update" if appointment.external_event_id else "create"
+        )
 
         message = self._send(
             customer,
@@ -345,6 +345,7 @@ class Engine:
         if appointment is not None:
             appointment.status = AppointmentStatus.CANCELLED
             self.store.save_appointment(appointment)
+            self._sync_calendar(appointment, customer, "cancel")
 
         ack = self._send(
             customer,
@@ -560,22 +561,45 @@ class Engine:
         return self.store.next_appointment(customer.id, after=at)
 
     def _free_slots(self, now: datetime) -> list[datetime]:
-        """The next few open slots, skipping everything already booked."""
-        taken: set[datetime] = set()
+        """The next few open slots, skipping anything the calendar says is busy."""
         slots: list[datetime] = []
+        length = timedelta(minutes=self.policy.slot_minutes)
         day = now.date()
         for _ in range(14):
             day = day + timedelta(days=1)
-            booked = self.store.appointments_between(
-                datetime(day.year, day.month, day.day),
-                datetime(day.year, day.month, day.day) + timedelta(days=1),
-            )
-            taken = {appointment.starts_at for appointment in booked}
-            for slot in self.policy.slots_on(day, taken):
+            day_start = datetime(day.year, day.month, day.day)
+            day_end = day_start + timedelta(days=1)
+            busy = self.calendar.busy_between(day_start, day_end)
+            for slot in self.policy.slots_on(day, set()):
+                if any(start < slot + length and slot < end for start, end in busy):
+                    continue
                 slots.append(slot)
                 if len(slots) >= self.policy.slots_to_offer:
                     return slots
         return slots
+
+    def _sync_calendar(self, appointment: Appointment, customer: Customer, action: str) -> None:
+        """Keep the business calendar in step with the booking.
+
+        A calendar failure is reported and swallowed: the customer's confirmation
+        is already stored, and losing it because Google was slow would be worse.
+        """
+        try:
+            if action == "cancel":
+                self.calendar.cancel_event(appointment, customer)
+                return
+            if action == "create":
+                external_id = self.calendar.create_event(appointment, customer)
+            else:
+                external_id = self.calendar.update_event(appointment, customer)
+            if external_id and external_id != appointment.external_event_id:
+                appointment.external_event_id = external_id
+                self.store.save_appointment(appointment)
+        except Exception as exc:  # noqa: BLE001 - reported, never fatal
+            print(
+                f"calendar sync failed for {appointment.id}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     def _send(
         self,
@@ -586,7 +610,6 @@ class Engine:
         appointment_id: str | None = None,
     ) -> Outbound:
         send_at = self.policy.next_sendable(at)
-        provider_id = self.messenger.send(customer, body)
         message = Outbound(
             to_phone=customer.phone,
             channel=customer.channel,
@@ -595,7 +618,5 @@ class Engine:
             at=send_at,
             customer_id=customer.id,
             appointment_id=appointment_id,
-            provider_id=provider_id,
         )
-        self.store.record_message(message)
-        return message
+        return self.delivery.send_now(message)

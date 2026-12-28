@@ -73,6 +73,7 @@ class Appointment:
     status: AppointmentStatus = AppointmentStatus.BOOKED
     reminder_sent_at: datetime | None = None
     followups_sent: int = 0
+    external_event_id: str = ""
 
     @property
     def is_open(self) -> bool:
