@@ -70,6 +70,7 @@ class Config:
                 "client_secret": env.get("GOOGLE_CLIENT_SECRET", ""),
                 "refresh_token": env.get("GOOGLE_REFRESH_TOKEN", ""),
                 "calendar_id": env.get("GOOGLE_CALENDAR_ID", "primary"),
+                "utc_offset_minutes": int(env.get("GOOGLE_UTC_OFFSET_MINUTES", "0")),
             },
         )
 
