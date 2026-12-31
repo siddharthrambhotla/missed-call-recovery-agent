@@ -40,8 +40,8 @@ of the day.
 Priya is a WhatsApp customer, but the first message goes by SMS. WhatsApp only
 lets a business send free text to someone who wrote in during the last 24 hours,
 and she had not written yet. Once she replies, the rest of the conversation is on
-WhatsApp. The demo also runs two mornings after the day, which is when the agent
-gives up on the people who ignored both nudges and rings them instead:
+WhatsApp. The demo also runs the next morning, which is when the agent gives up
+on the people who ignored both nudges and rings them instead:
 
 ```
 Wed 30 Dec 08:00  nobody replied to the nudges, so the agent rings them
@@ -274,9 +274,14 @@ That covers the three ways a duplicate used to be possible:
 - **A duplicate webhook.** Provider events carry their own id and the events
   table refuses a repeat, so a redelivered missed call or a redelivered reply
   cannot produce a second text.
-- **A network timeout after the provider accepted.** The retry goes out with the
-  same `Idempotency-Key` header, which Twilio honours, so a message that was
-  already accepted is not sent twice.
+- **A network timeout after the provider accepted.** This is the one the agent
+  cannot settle alone. The retry carries the same `Idempotency-Key` header, which
+  a provider uses if it supports one, and the queue gives up after five attempts
+  so the window for a duplicate stays small. Twilio does not document an
+  idempotency key on its Messages API, so on SMS an ambiguous timeout can still
+  produce a second text. That is a limit of the provider rather than something
+  the code can fix, and it is worth saying before promising a clinic exactly
+  once.
 
 The retry counter in the key is what keeps legitimate repeats working: the first
 nudge and the second nudge are different messages and both go out.
