@@ -7,6 +7,7 @@ WhatsApp directly: it hands each message to a Messenger adapter.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from datetime import datetime, timedelta
@@ -42,6 +43,12 @@ class Messenger(Protocol):
 
     def send(self, customer: Customer, body: str) -> str:
         """Deliver the message and return the provider's message id."""
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
 
 
 def first_name(name: str) -> str:
@@ -92,6 +99,7 @@ class Engine:
         messenger: Messenger | None = None,
         delivery: DeliveryService | None = None,
         calendar: CalendarAdapter | None = None,
+        voice=None,
     ) -> None:
         from .adapters.console import ConsoleMessenger
 
@@ -99,7 +107,7 @@ class Engine:
         self.policy = policy or Policy()
         self.messenger = messenger or ConsoleMessenger()
         self.delivery = delivery or DeliveryService(
-            store, self.messenger, base_delay_seconds=60, max_attempts=5
+            store, self.messenger, base_delay_seconds=60, max_attempts=5, voice=voice
         )
         self.calendar = calendar or LocalCalendar(store, slot_minutes=self.policy.slot_minutes)
 
@@ -138,6 +146,7 @@ class Engine:
             "no_show_recoveries": counts.get("no_show_recovery", 0),
             "follow_ups": counts.get("followup_nudge", 0),
             "opted_out": counts.get("opt_out_ack", 0),
+            "voice_calls": counts.get("voice_escalation", 0),
             "no_shows": sum(
                 1
                 for appointment in self.store.all_appointments()
@@ -388,6 +397,74 @@ class Engine:
         )
         return messages
 
+    def _escalate_to_voice(
+        self, customer: Customer, conversation: dict, now: datetime
+    ) -> list[Outbound]:
+        """Ring the customer after the last nudge, before writing the slot off.
+
+        A notification waits, a call interrupts. This is the last attempt to keep
+        a booking that two texts did not save, and it goes through the same
+        adapter table as the messages, so the provider is a configuration choice.
+        """
+        appointment = (
+            self.store.appointment(conversation["appointment_id"])
+            if conversation.get("appointment_id")
+            else None
+        )
+        if appointment is not None and appointment.is_open:
+            script = self.policy.render(
+                "voice_script",
+                first_name=first_name(customer.name),
+                service=appointment.service,
+                when=self.policy.format_when(appointment.starts_at),
+            )
+        else:
+            script = self.policy.render("voice_script_open", business=self.policy.business_name)
+
+        message = self._send(
+            customer,
+            script,
+            "voice_escalation",
+            now,
+            appointment_id=appointment.id if appointment else None,
+            channel=Channel.VOICE,
+        )
+        self.store.save_conversation(
+            customer.phone,
+            ConversationState.VOICE_ESCALATED,
+            appointment_id=conversation.get("appointment_id"),
+            slots=[],
+            last_outbound_at=message.at,
+            followups=conversation["followups"],
+        )
+        return [message]
+
+    def record_call_outcome(self, provider_id: str, outcome: str) -> bool:
+        """Take the result of an outbound call and close the loop.
+
+        Connected leaves the conversation open so the customer can still reply.
+        Anything that means nobody spoke to a person writes the booking off,
+        which is the same end state the agent would have reached without the call.
+        """
+        row = self.store.message_by_provider_id(provider_id)
+        if row is None or row["channel"] != Channel.VOICE.value:
+            return False
+        self.store.set_outcome(int(row["id"]), outcome)
+
+        conversation = self.store.conversation(row["to_phone"])
+        if (
+            outcome in {"no_answer", "voicemail", "failed", "declined"}
+            and conversation["state"] == ConversationState.VOICE_ESCALATED.value
+        ):
+            self.store.save_conversation(
+                row["to_phone"],
+                ConversationState.LOST,
+                appointment_id=conversation.get("appointment_id"),
+                last_outbound_at=_parse_iso(conversation.get("last_outbound_at")),
+                followups=conversation.get("followups", 0),
+            )
+        return True
+
     def _opt_out(self, customer: Customer, at: datetime) -> list[Outbound]:
         self.store.set_opted_out(customer.phone)
         message = self._send(
@@ -492,6 +569,9 @@ class Engine:
                 continue
 
             if conversation["followups"] >= self.policy.max_followups:
+                if self.policy.voice_escalation and self.delivery.router.supports(Channel.VOICE):
+                    out.extend(self._escalate_to_voice(customer, conversation, now))
+                    continue
                 self.store.save_conversation(
                     phone,
                     ConversationState.LOST,
@@ -526,6 +606,7 @@ class Engine:
                 intent,
                 now,
                 appointment_id=appointment.id if appointment else None,
+                dedupe_hint=f"{intent}-{conversation['followups'] + 1}",
             )
             self.store.save_conversation(
                 phone,
@@ -601,6 +682,25 @@ class Engine:
                 file=sys.stderr,
             )
 
+    def _whatsapp_window_open(self, customer: Customer, at: datetime) -> bool:
+        from .adapters.whatsapp import WhatsAppCloud
+
+        return WhatsAppCloud.window_is_open(
+            self.store.last_inbound_at(customer.phone), at, self.policy.whatsapp_window_hours
+        )
+
+    @staticmethod
+    def _idempotency_key(
+        phone: str,
+        intent: str,
+        appointment_id: str | None,
+        body: str,
+        hint: str = "",
+    ) -> str:
+        """Stable for the same logical message, different for a legitimate repeat."""
+        material = f"{phone}|{intent}|{appointment_id or ''}|{hint}|{body}"
+        return hashlib.sha256(material.encode()).hexdigest()[:40]
+
     def _send(
         self,
         customer: Customer,
@@ -608,15 +708,32 @@ class Engine:
         intent: str,
         at: datetime,
         appointment_id: str | None = None,
+        channel: Channel | None = None,
+        dedupe_hint: str = "",
     ) -> Outbound:
         send_at = self.policy.next_sendable(at)
+        requested = channel or customer.channel
+        chosen = requested
+        channel_requested = ""
+
+        # A WhatsApp line may only send free text inside 24 hours of the
+        # customer's last message. A reply to a cold missed call is outside it,
+        # so it goes by SMS rather than being rejected at the provider.
+        if requested is Channel.WHATSAPP and not self._whatsapp_window_open(customer, send_at):
+            chosen = Channel.SMS
+            channel_requested = Channel.WHATSAPP.value
+
         message = Outbound(
             to_phone=customer.phone,
-            channel=customer.channel,
+            channel=chosen,
             body=body,
             intent=intent,
             at=send_at,
             customer_id=customer.id,
             appointment_id=appointment_id,
+            idempotency_key=self._idempotency_key(
+                customer.phone, intent, appointment_id, body, dedupe_hint
+            ),
+            channel_requested=channel_requested,
         )
         return self.delivery.send_now(message)

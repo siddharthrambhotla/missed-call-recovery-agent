@@ -20,7 +20,7 @@ class FlakyMessenger:
         self.failures = failures
         self.calls: list[str] = []
 
-    def send(self, customer: Customer, body: str) -> str:
+    def send(self, customer: Customer, body: str, idempotency_key: str = "") -> str:
         self.calls.append(body)
         if self.failures > 0:
             self.failures -= 1

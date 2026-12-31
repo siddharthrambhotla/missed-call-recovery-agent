@@ -54,7 +54,7 @@ class WhatsAppCloud:
             raise MessengerError(f"WhatsApp rejected the message ({status}): {error}")
         return str(data["messages"][0].get("id", ""))
 
-    def send(self, customer: Customer, body: str) -> str:
+    def send(self, customer: Customer, body: str, idempotency_key: str = "") -> str:
         return self._post(
             {
                 "messaging_product": "whatsapp",
@@ -63,6 +63,18 @@ class WhatsAppCloud:
                 "text": {"body": body},
             }
         )
+
+    @staticmethod
+    def window_is_open(last_inbound_at, now, hours: int = 24) -> bool:
+        """Meta allows free text only inside 24 hours of the customer's last message.
+
+        Outside that window the agent has to use SMS or an approved template, so
+        this is checked before every WhatsApp send rather than discovered when the
+        provider rejects it.
+        """
+        if last_inbound_at is None:
+            return False
+        return (now - last_inbound_at).total_seconds() < hours * 3600
 
     def send_template(self, customer: Customer, variables: list[str] | None = None) -> str:
         if not self.template_name:

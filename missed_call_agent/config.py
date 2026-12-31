@@ -27,6 +27,9 @@ class Config:
     quiet_hours_start: int = 20
     quiet_hours_end: int = 8
     calendar: str = "local"  # local, google
+    voice_channel: str = "none"  # none, console, twilio
+    voice_escalation: bool = False
+    whatsapp_window_hours: int = 24
     retry_base_delay_seconds: int = 60
     retry_max_attempts: int = 5
     twilio: dict = field(default_factory=dict)
@@ -52,12 +55,17 @@ class Config:
             quiet_hours_start=int(env.get("QUIET_HOURS_START", "20")),
             quiet_hours_end=int(env.get("QUIET_HOURS_END", "8")),
             calendar=env.get("CALENDAR", "local"),
+            voice_channel=env.get("VOICE_CHANNEL", "none"),
+            voice_escalation=env.get("VOICE_ESCALATION", "off").strip().lower()
+            in {"1", "true", "yes", "on"},
+            whatsapp_window_hours=int(env.get("WHATSAPP_WINDOW_HOURS", "24")),
             retry_base_delay_seconds=int(env.get("RETRY_BASE_DELAY_SECONDS", "60")),
             retry_max_attempts=int(env.get("RETRY_MAX_ATTEMPTS", "5")),
             twilio={
                 "account_sid": env.get("TWILIO_ACCOUNT_SID", ""),
                 "auth_token": env.get("TWILIO_AUTH_TOKEN", ""),
                 "from_number": env.get("TWILIO_FROM_NUMBER", ""),
+                "status_callback_url": env.get("TWILIO_STATUS_CALLBACK_URL", ""),
             },
             whatsapp={
                 "token": env.get("WHATSAPP_TOKEN", ""),
@@ -92,6 +100,16 @@ class Config:
             ):
                 if not self.whatsapp.get(key):
                     problems.append(f"WhatsApp is selected but {name} is not set")
+        if self.voice_escalation and self.voice_channel == "twilio":
+            for key, name in (
+                ("account_sid", "TWILIO_ACCOUNT_SID"),
+                ("auth_token", "TWILIO_AUTH_TOKEN"),
+                ("from_number", "TWILIO_FROM_NUMBER"),
+            ):
+                if not self.twilio.get(key):
+                    problems.append(f"Voice escalation is on but {name} is not set")
+        if self.voice_escalation and self.voice_channel == "none":
+            problems.append("VOICE_ESCALATION is on but VOICE_CHANNEL is none")
         if self.calendar == "google":
             for key, name in (
                 ("client_id", "GOOGLE_CLIENT_ID"),

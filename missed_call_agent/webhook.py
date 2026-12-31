@@ -5,6 +5,7 @@
     GET  /webhooks/twilio/voice      Twilio answers a call: returns TwiML
     POST /webhooks/twilio/voice      Twilio reports how the call ended
     POST /webhooks/twilio/sms        an inbound text
+    POST /webhooks/twilio/call-status  how an outbound escalation call ended
     GET  /webhooks/whatsapp          Meta's verification handshake
     POST /webhooks/whatsapp          inbound WhatsApp messages
 
@@ -19,7 +20,7 @@ import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .adapters.twilio import TwilioVoice
+from .adapters.twilio import TwilioVoice, TwilioVoiceCaller
 from .adapters.whatsapp import WhatsAppCloud
 from .config import Config
 from .dashboard import render as render_dashboard
@@ -72,6 +73,15 @@ class WebhookApp:
         from .models import Event, EventKind
 
         return EventKind.MESSAGE
+
+    def handle_call_status(self, form: dict) -> bool:
+        """Twilio reports how an outbound call ended. Record it against the call."""
+        provider_id = form.get("CallSid", "")
+        if not provider_id:
+            return False
+        return self.engine.record_call_outcome(
+            provider_id, TwilioVoiceCaller.outcome_from_callback(form)
+        )
 
     def handle_whatsapp(self, payload: dict) -> int:
         handled = 0
@@ -159,6 +169,9 @@ def make_handler(app: WebhookApp):
                 return
             if path == "/webhooks/twilio/sms":
                 self._json(200, {"sent": app.handle_sms(form)})
+                return
+            if path == "/webhooks/twilio/call-status":
+                self._json(200, {"handled": app.handle_call_status(form)})
                 return
             self._json(404, {"error": "not found"})
 

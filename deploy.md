@@ -65,6 +65,11 @@ Twilio, on the phone number:
 - Voice: "Call status changes" to the same URL
 - Messaging: "A message comes in" to `https://agent.example.com/webhooks/twilio/sms`
 
+If you use the voice escalation, set `VOICE_CHANNEL=twilio`, `VOICE_ESCALATION=on`
+and `TWILIO_STATUS_CALLBACK_URL=https://agent.example.com/webhooks/twilio/call-status`
+in `.env`. That last URL is where Twilio reports how each outbound call ended, and
+the agent uses it to decide whether to keep the booking or write it off.
+
 Meta, in the app dashboard:
 
 - Callback URL `https://agent.example.com/webhooks/whatsapp`

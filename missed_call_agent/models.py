@@ -19,6 +19,7 @@ def from_iso(value: str) -> datetime:
 class Channel(str, Enum):
     SMS = "sms"
     WHATSAPP = "whatsapp"
+    VOICE = "voice"
 
 
 class EventKind(str, Enum):
@@ -41,6 +42,7 @@ class ConversationState(str, Enum):
     AWAITING_REPLY = "awaiting_reply"
     RESCHEDULING = "rescheduling"
     CONFIRMED = "confirmed"
+    VOICE_ESCALATED = "voice_escalated"
     LOST = "lost"
     OPTED_OUT = "opted_out"
 
@@ -98,7 +100,7 @@ class Event:
 
 @dataclass
 class Outbound:
-    """A message the agent decided to send."""
+    """A message or call the agent decided to send."""
 
     to_phone: str
     channel: Channel
@@ -109,3 +111,9 @@ class Outbound:
     appointment_id: str | None = None
     provider_id: str = ""
     meta: dict = field(default_factory=dict)
+    # Stable for the same message, so a retry or a duplicate webhook cannot send
+    # it twice. Derived by the engine, enforced by a unique index in the store.
+    idempotency_key: str = ""
+    # What the agent wanted to use before the WhatsApp window forced a fallback.
+    channel_requested: str = ""
+    outcome: str = ""

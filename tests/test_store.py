@@ -33,7 +33,7 @@ class MigrationTests(unittest.TestCase):
     def test_migrations_are_applied_and_recorded(self) -> None:
         store = SQLiteStore(":memory:")
         rows = store._fetchall("SELECT version FROM schema_migrations ORDER BY version")
-        self.assertEqual([row["version"] for row in rows], [1, 2, 3])
+        self.assertEqual([row["version"] for row in rows], [1, 2, 3, 4])
 
     def test_running_again_is_a_no_op(self) -> None:
         store = SQLiteStore(":memory:")

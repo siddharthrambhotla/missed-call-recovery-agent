@@ -21,8 +21,12 @@ class MessengerError(RuntimeError):
 
 
 class Messenger(Protocol):
-    def send(self, customer: Customer, body: str) -> str:
-        """Deliver the message and return the provider's message id."""
+    def send(self, customer: Customer, body: str, idempotency_key: str = "") -> str:
+        """Deliver the message and return the provider's message id.
+
+        The idempotency key is passed through to providers that accept one, so a
+        retried POST is dropped at their end as well as ours.
+        """
 
 
 def urllib_transport(url: str, method: str, headers: dict, body: bytes | None) -> tuple[int, str]:

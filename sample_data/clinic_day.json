@@ -6,33 +6,165 @@
     "max_followups": 2,
     "open_hour": 10,
     "close_hour": 18,
-    "demo_end": "2026-12-29T18:30:00"
+    "demo_end": "2026-12-29T18:30:00",
+    "demo_voice_ticks": [
+      "2026-12-30T08:00:00",
+      "2026-12-30T12:00:00"
+    ]
   },
   "customers": [
-    {"id": "cus-1", "name": "Priya Nair", "phone": "+919845012301", "channel": "whatsapp"},
-    {"id": "cus-2", "name": "Arun Menon", "phone": "+919845012302", "channel": "sms"},
-    {"id": "cus-3", "name": "Divya Raghavan", "phone": "+919845012303", "channel": "whatsapp"},
-    {"id": "cus-4", "name": "Karthik Suresh", "phone": "+919845012304", "channel": "sms"},
-    {"id": "cus-5", "name": "Meera Joshi", "phone": "+919845012305", "channel": "sms"},
-    {"id": "cus-6", "name": "Rohan Iyer", "phone": "+919845012306", "channel": "sms"}
+    {
+      "id": "cus-1",
+      "name": "Priya Nair",
+      "phone": "+919845012301",
+      "channel": "whatsapp"
+    },
+    {
+      "id": "cus-2",
+      "name": "Arun Menon",
+      "phone": "+919845012302",
+      "channel": "sms"
+    },
+    {
+      "id": "cus-3",
+      "name": "Divya Raghavan",
+      "phone": "+919845012303",
+      "channel": "whatsapp"
+    },
+    {
+      "id": "cus-4",
+      "name": "Karthik Suresh",
+      "phone": "+919845012304",
+      "channel": "sms"
+    },
+    {
+      "id": "cus-5",
+      "name": "Meera Joshi",
+      "phone": "+919845012305",
+      "channel": "sms"
+    },
+    {
+      "id": "cus-6",
+      "name": "Rohan Iyer",
+      "phone": "+919845012306",
+      "channel": "sms"
+    }
   ],
   "appointments": [
-    {"id": "apt-1", "customer_id": "cus-1", "starts_at": "2026-12-30T10:00:00", "service": "cleaning", "status": "booked"},
-    {"id": "apt-2", "customer_id": "cus-2", "starts_at": "2026-12-30T11:30:00", "service": "root canal", "status": "booked"},
-    {"id": "apt-3", "customer_id": "cus-3", "starts_at": "2026-12-31T15:00:00", "service": "whitening", "status": "booked"},
-    {"id": "apt-4", "customer_id": "cus-4", "starts_at": "2026-12-29T16:00:00", "service": "checkup", "status": "booked"},
-    {"id": "apt-5", "customer_id": "cus-5", "starts_at": "2026-12-29T15:00:00", "service": "filling", "status": "booked"},
-    {"id": "apt-6", "customer_id": "cus-6", "starts_at": "2026-12-30T09:00:00", "service": "checkup", "status": "booked"}
+    {
+      "id": "apt-1",
+      "customer_id": "cus-1",
+      "starts_at": "2026-12-30T10:00:00",
+      "service": "cleaning",
+      "status": "booked"
+    },
+    {
+      "id": "apt-2",
+      "customer_id": "cus-2",
+      "starts_at": "2026-12-30T11:30:00",
+      "service": "root canal",
+      "status": "booked"
+    },
+    {
+      "id": "apt-3",
+      "customer_id": "cus-3",
+      "starts_at": "2026-12-31T15:00:00",
+      "service": "whitening",
+      "status": "booked"
+    },
+    {
+      "id": "apt-4",
+      "customer_id": "cus-4",
+      "starts_at": "2026-12-29T16:00:00",
+      "service": "checkup",
+      "status": "booked"
+    },
+    {
+      "id": "apt-5",
+      "customer_id": "cus-5",
+      "starts_at": "2026-12-29T15:00:00",
+      "service": "filling",
+      "status": "booked"
+    },
+    {
+      "id": "apt-6",
+      "customer_id": "cus-6",
+      "starts_at": "2026-12-30T09:00:00",
+      "service": "checkup",
+      "status": "booked"
+    }
   ],
   "events": [
-    {"id": "ev-1", "kind": "missed_call", "phone": "+919845012301", "at": "2026-12-29T09:12:00", "customer_name": "Priya Nair", "label": "missed call from Priya Nair (has a booking tomorrow)"},
-    {"id": "ev-2", "kind": "message", "phone": "+919845012301", "at": "2026-12-29T09:20:00", "body": "yes", "label": "Priya replies"},
-    {"id": "ev-3", "kind": "missed_call", "phone": "+919845012304", "at": "2026-12-29T09:41:00", "customer_name": "Karthik Suresh", "label": "missed call from Karthik Suresh (booked at 4pm today)"},
-    {"id": "ev-4", "kind": "message", "phone": "+919845012304", "at": "2026-12-29T09:55:00", "body": "2", "label": "Karthik asks to move it"},
-    {"id": "ev-5", "kind": "message", "phone": "+919845012304", "at": "2026-12-29T10:03:00", "body": "2", "label": "Karthik picks the second slot"},
-    {"id": "ev-6", "kind": "missed_call", "phone": "+919845012999", "at": "2026-12-29T11:20:00", "label": "missed call from a number nobody recognises"},
-    {"id": "ev-7", "kind": "message", "phone": "+919845012999", "at": "2026-12-29T11:34:00", "body": "hi, do you do implants?", "label": "unknown caller writes in"},
-    {"id": "ev-8", "kind": "message", "phone": "+919845012302", "at": "2026-12-29T14:05:00", "body": "cant make it tomorrow sorry", "label": "Arun cancels"},
-    {"id": "ev-9", "kind": "message", "phone": "+919845012302", "at": "2026-12-29T14:11:00", "body": "1", "label": "Arun takes a new slot"}
+    {
+      "id": "ev-1",
+      "kind": "missed_call",
+      "phone": "+919845012301",
+      "at": "2026-12-29T09:12:00",
+      "customer_name": "Priya Nair",
+      "label": "missed call from Priya Nair (has a booking tomorrow)"
+    },
+    {
+      "id": "ev-2",
+      "kind": "message",
+      "phone": "+919845012301",
+      "at": "2026-12-29T09:20:00",
+      "body": "yes",
+      "label": "Priya replies"
+    },
+    {
+      "id": "ev-3",
+      "kind": "missed_call",
+      "phone": "+919845012304",
+      "at": "2026-12-29T09:41:00",
+      "customer_name": "Karthik Suresh",
+      "label": "missed call from Karthik Suresh (booked at 4pm today)"
+    },
+    {
+      "id": "ev-4",
+      "kind": "message",
+      "phone": "+919845012304",
+      "at": "2026-12-29T09:55:00",
+      "body": "2",
+      "label": "Karthik asks to move it"
+    },
+    {
+      "id": "ev-5",
+      "kind": "message",
+      "phone": "+919845012304",
+      "at": "2026-12-29T10:03:00",
+      "body": "2",
+      "label": "Karthik picks the second slot"
+    },
+    {
+      "id": "ev-6",
+      "kind": "missed_call",
+      "phone": "+919845012999",
+      "at": "2026-12-29T11:20:00",
+      "label": "missed call from a number nobody recognises"
+    },
+    {
+      "id": "ev-7",
+      "kind": "message",
+      "phone": "+919845012999",
+      "at": "2026-12-29T11:34:00",
+      "body": "hi, do you do implants?",
+      "label": "unknown caller writes in"
+    },
+    {
+      "id": "ev-8",
+      "kind": "message",
+      "phone": "+919845012302",
+      "at": "2026-12-29T14:05:00",
+      "body": "cant make it tomorrow sorry",
+      "label": "Arun cancels"
+    },
+    {
+      "id": "ev-9",
+      "kind": "message",
+      "phone": "+919845012302",
+      "at": "2026-12-29T14:11:00",
+      "body": "1",
+      "label": "Arun takes a new slot"
+    }
   ]
 }

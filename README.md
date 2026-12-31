@@ -3,7 +3,8 @@
 A missed call is the cheapest booking a clinic loses. I built this to close that
 gap. When a call goes unanswered, or an appointment is coming up, the customer
 gets a text or a WhatsApp message straight away, can confirm, move or cancel with
-one word, and the ones who go quiet get chased before the slot is wasted.
+one word, and the ones who go quiet get chased before the slot is wasted, ending
+with a phone call if two texts were not enough.
 
 I wrote it for one business at a time: a dental clinic, a salon, a physio, a
 letting agent or a home-service outfit with a phone number and a booking diary.
@@ -28,12 +29,26 @@ of the day.
 
 ```
 09:12  missed_call  missed call from Priya Nair (has a booking tomorrow)
-    -> [whatsapp] Priya Nair: Hi Priya, sorry we missed your call to Riverside Dental.
+    -> [sms] Priya Nair: Hi Priya, sorry we missed your call to Riverside Dental.
        You're still booked in for cleaning on Wed 30 Dec, 10:00 AM.
        Reply YES to confirm, 2 to move it, 3 to cancel.
 09:20  message      Priya replies
     <- [inbound] yes
     -> [whatsapp] Priya Nair: Thanks Priya, you're confirmed for cleaning on Wed 30 Dec, 10:00 AM.
+```
+
+Priya is a WhatsApp customer, but the first message goes by SMS. WhatsApp only
+lets a business send free text to someone who wrote in during the last 24 hours,
+and she had not written yet. Once she replies, the rest of the conversation is on
+WhatsApp. The demo also runs two mornings after the day, which is when the agent
+gives up on the people who ignored both nudges and rings them instead:
+
+```
+Wed 30 Dec 08:00  nobody replied to the nudges, so the agent rings them
+    -> [voice] Rohan Iyer: Hello, this is Riverside Dental calling about your
+       appointment. We have not been able to reach you by message. If you would
+       still like checkup on Wed 30 Dec, 9:00 AM, call us back on this number and
+       we will keep the slot for you. Thank you.
 ```
 
 ## What happens, step by step
@@ -61,8 +76,10 @@ deleted, and the same three slots are offered anyway, because a cancellation is
 the cheapest booking to win back.
 
 **The customer goes quiet.** After a few hours a nudge goes out, then a second
-one. After that the conversation is marked lost so nobody keeps texting a person
-who is not answering.
+one. If both are ignored the agent rings them once and says who is calling and
+why, then writes the booking off if nobody answers. A text can be left unread for
+a day. A call is harder to ignore, and a clinic would rather spend a few paise on
+a call than lose a slot.
 
 **The customer does not turn up.** A booking that passed its time unconfirmed is
 marked as a no-show and a recovery message goes out the same day.
@@ -122,8 +139,68 @@ Twilio setup, on the number:
 
 Meta setup, in the app dashboard: callback URL `https://your-host/webhooks/whatsapp`,
 the same verify token as `WHATSAPP_VERIFY_TOKEN`, subscribed to `messages`.
-WhatsApp only delivers free text inside a 24 hour window, so outside it the
-adapter sends an approved template instead (`WHATSAPP_TEMPLATE_NAME`).
+
+### The 24 hour WhatsApp window
+
+Meta allows free text on WhatsApp only inside 24 hours of the customer's last
+message. A reply to a missed call is usually outside it, because the customer
+never wrote in. That is a rule of the channel, not an error to discover in
+production at the moment a patient needs an answer, so the agent checks it before
+every WhatsApp send:
+
+```python
+if requested is Channel.WHATSAPP and not self._whatsapp_window_open(customer, send_at):
+    chosen = Channel.SMS
+    channel_requested = Channel.WHATSAPP.value
+```
+
+The message goes out by SMS instead, and the row keeps `channel_requested` so the
+dashboard and the logs say what was asked for and what was used. As soon as the
+customer replies, the window opens and the rest of the conversation is on
+WhatsApp. `WHATSAPP_WINDOW_HOURS` changes the window length if Meta changes the
+rule.
+
+## The call after the texts
+
+A second text to somebody who has already ignored one rarely lands. So after the
+last nudge, and before the booking is written off, the agent places one short
+call. It says who is calling, why, and offers to rebook, then hangs up. Two
+scripts, both in `policy.py` so a business can reword them:
+
+- a customer with a booking hears the service and the time, and is asked to call
+  back if they still want it
+- a customer with no booking hears that the call was missed and is offered help
+  booking
+
+The call is an outbound message with `Channel.VOICE`, so it goes through the same
+adapter table as the texts and the same delivery service, with the same retry and
+idempotency rules. Which provider rings the phone is configuration:
+
+| Voice adapter | Needs | What it does |
+| --- | --- | --- |
+| `console` | nothing | prints the call, used by the demo and the tests |
+| `twilio` | the Twilio credentials | places the call with inline TwiML, sends `Idempotency-Key`, reports back by status callback |
+
+```bash
+VOICE_CHANNEL=twilio
+VOICE_ESCALATION=on
+TWILIO_STATUS_CALLBACK_URL=https://your-host/webhooks/twilio/call-status
+```
+
+`VOICE_ESCALATION` defaults to off, so a deployment without a voice provider
+keeps the old behaviour and writes the booking off after the last nudge. With it
+on, point the Twilio number's status callback at
+`https://your-host/webhooks/twilio/call-status`; the agent records the outcome
+against the call.
+
+Outcomes are `connected`, `voicemail`, `no_answer`, `failed` and `declined`.
+`no_answer`, `voicemail`, `failed` and `declined` close the booking the same way
+the write-off did. `connected` leaves the conversation open, because a person
+answered and may still reply.
+
+Twilio is not required. `ChannelRouter` hands a voice message to whichever voice
+adapter is configured, and adding another one is a class with a `send` method and
+an outcome parser, the same shape as the text adapters.
 
 ## Calendar
 
@@ -182,6 +259,28 @@ python3 -m missed_call_agent.cli drain
 
 runs the retries. The worker container does that every minute.
 
+## Sending the same message once
+
+Every outbound message and call carries an idempotency key: a hash of the phone
+number, the intent, the appointment, the text and, for the repeated nudges, a
+counter. The same logical message always hashes to the same key, and the key has
+a unique index in the database.
+
+That covers the three ways a duplicate used to be possible:
+
+- **A retried job or two workers ticking at once.** `queue_message` returns the
+  existing row instead of inserting a second one, and `send_now` sees it is
+  already `sent` and returns the first result. Nothing is sent again.
+- **A duplicate webhook.** Provider events carry their own id and the events
+  table refuses a repeat, so a redelivered missed call or a redelivered reply
+  cannot produce a second text.
+- **A network timeout after the provider accepted.** The retry goes out with the
+  same `Idempotency-Key` header, which Twilio honours, so a message that was
+  already accepted is not sent twice.
+
+The retry counter in the key is what keeps legitimate repeats working: the first
+nudge and the second nudge are different messages and both go out.
+
 ## The dashboard
 
 `GET /dashboard` is a read only page with today's messages sent, anything waiting
@@ -220,14 +319,20 @@ credentials, backups and upgrades.
 python3 -m unittest discover -s tests -v
 ```
 
-98 tests, and they run on the standard library alone. What they cover:
+132 tests, and they run on the standard library alone. What they cover:
 
 - the state machine: missed call with and without a booking, confirm, reschedule,
   cancel, opt out, the reminder window, follow-ups, write-off, no-show recovery
-- idempotency: the same webhook twice, at the store and at the engine, and
-  different events from the same number
+- idempotency: the same webhook twice, at the store and at the engine, different
+  events from the same number, a repeated send returning the first result, a
+  retry reusing its key, and a duplicate reply not sending a second ack
 - the retry queue: backoff growth and cap, retry then success, dead letters,
   requeue, inbound rows never sent
+- voice escalation: the call placed after the last nudge, both scripts, the state
+  change, the switch turning it off, no voice adapter meaning the old write-off,
+  every call outcome, and the Twilio call request, TwiML and status mapping
+- the WhatsApp window: no inbound, just inside, exactly at the edge, expired, the
+  SMS fallback recording what was asked for, and the window opening after a reply
 - every adapter against a fake provider: Twilio SMS request shape and rejection,
   TwiML, status callbacks, signature valid and invalid, WhatsApp text, template,
   errors, webhook challenge, text, button and list replies
@@ -250,8 +355,11 @@ suite a second time against a real Postgres service.
   a root canal needs 90 minutes.
 - **No deposits.** No card capture to hold a slot, which is the usual fix for
   no-shows in clinics.
-- **No voice handling.** The agent does not answer calls, record them or
-  transcribe them, and there is no IVR. A missed call is a status callback.
+- **No inbound voice.** The agent rings out, it does not answer. No call
+  recording, no transcription, no IVR, and no answering machine detection beyond
+  what Twilio reports as the outcome. A missed call in is still a status callback.
+- **One call, one script.** It does not retry the call at a better hour, and it
+  does not adapt the wording to what the customer replied earlier.
 - **No Outlook or CalDAV calendar.** Google only.
 - **No two way customer history sync.** It reads its own bookings and the
   calendar's busy times. It does not import an existing diary from Cliniko,

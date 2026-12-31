@@ -5,4 +5,4 @@ so a buyer can clone it, run the demo and see real output before signing up for
 any telephony or messaging provider.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

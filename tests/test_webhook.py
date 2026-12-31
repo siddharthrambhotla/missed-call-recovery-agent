@@ -152,3 +152,47 @@ class DashboardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CallStatusWebhookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from datetime import datetime, timedelta
+
+        from missed_call_agent.adapters.console import ConsoleVoiceCaller
+        from missed_call_agent.models import Appointment, Channel, Customer, Event, EventKind
+
+        self.store = SQLiteStore(":memory:")
+        self.caller = ConsoleVoiceCaller(echo=False)
+        self.engine = Engine(
+            self.store,
+            Policy(business_name="Riverside Dental", max_followups=0),
+            ConsoleMessenger(echo=False),
+            voice=self.caller,
+        )
+        customer = self.store.upsert_customer(
+            Customer(id="cus-1", name="Rohan Iyer", phone="+919800000001", channel=Channel.SMS)
+        )
+        start = datetime(2026, 12, 29, 9, 0)
+        self.store.add_appointment(
+            Appointment(
+                id="apt-1",
+                customer_id=customer.id,
+                starts_at=start + timedelta(days=3),
+                service="checkup",
+            )
+        )
+        self.engine.ingest(
+            Event(id="ev-1", kind=EventKind.MISSED_CALL, phone=customer.phone, at=start)
+        )
+        self.engine.tick(start + timedelta(hours=4))
+        self.app = WebhookApp(self.engine, Config.from_env({}))
+
+    def test_a_reported_call_outcome_closes_the_loop(self) -> None:
+        handled = self.app.handle_call_status({"CallSid": "console-call-1", "CallStatus": "no-answer"})
+        self.assertTrue(handled)
+        row = [row for row in self.store.messages() if row["channel"] == "voice"][0]
+        self.assertEqual(row["outcome"], "no_answer")
+        self.assertEqual(self.store.conversation("+919800000001")["state"], "lost")
+
+    def test_a_form_without_a_call_id_is_ignored(self) -> None:
+        self.assertFalse(self.app.handle_call_status({"CallStatus": "completed"}))

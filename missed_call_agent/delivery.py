@@ -12,7 +12,30 @@ from __future__ import annotations
 import random
 from datetime import datetime, timedelta
 
+from .adapters.base import MessengerError
 from .models import Channel, Customer, Outbound
+
+
+class ChannelRouter:
+    """Picks the adapter for a channel.
+
+    Text and voice have separate adapters because they are separate products at
+    every provider, but everything above this line still sees one Messenger.
+    """
+
+    def __init__(self, default, voice=None) -> None:
+        self.default = default
+        self.voice = voice
+
+    def supports(self, channel: Channel) -> bool:
+        return channel is not Channel.VOICE or self.voice is not None
+
+    def for_channel(self, channel: Channel):
+        if channel is Channel.VOICE:
+            if self.voice is None:
+                raise MessengerError("no voice adapter is configured for VOICE_ESCALATION")
+            return self.voice
+        return self.default
 
 
 class DeliveryService:
@@ -25,9 +48,11 @@ class DeliveryService:
         max_delay_seconds: int = 3600,
         jitter_ratio: float = 0.2,
         rng: random.Random | None = None,
+        voice=None,
     ) -> None:
         self.store = store
         self.messenger = messenger
+        self.router = messenger if isinstance(messenger, ChannelRouter) else ChannelRouter(messenger, voice)
         self.base_delay_seconds = base_delay_seconds
         self.max_attempts = max_attempts
         self.max_delay_seconds = max_delay_seconds
@@ -59,8 +84,11 @@ class DeliveryService:
             channel=Channel(row["channel"]),
         )
 
+        adapter = self.router.for_channel(Channel(row["channel"]))
         try:
-            provider_id = self.messenger.send(customer, row["body"])
+            provider_id = adapter.send(
+                customer, row["body"], idempotency_key=row["idempotency_key"] or ""
+            )
         except Exception as exc:  # a provider error must never lose a customer
             attempts = int(row["attempts"]) + 1
             if attempts >= self.max_attempts:
@@ -83,8 +111,20 @@ class DeliveryService:
         return results
 
     def send_now(self, message: Outbound) -> Outbound:
-        """Queue a message and make the first delivery attempt."""
+        """Queue a message and make the first delivery attempt.
+
+        If this exact message already exists, its first result is returned and
+        nothing is sent again. That is what makes a retried webhook, a retried
+        job or two workers ticking at once harmless.
+        """
         message_id = self.store.queue_message(message)
+        stored = self.store.message_by_id(message_id) or {}
+        if stored.get("status") == "sent":
+            message.provider_id = stored.get("provider_id") or ""
+            message.outcome = stored.get("outcome") or ""
+            message.meta = dict(message.meta or {}, message_id=message_id, status="duplicate")
+            return message
+
         outcome = self.attempt(message_id, now=message.at)
         stored = self.store.message_by_id(message_id) or {}
         message.provider_id = stored.get("provider_id") or ""

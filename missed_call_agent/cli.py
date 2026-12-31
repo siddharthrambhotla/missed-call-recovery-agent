@@ -14,8 +14,8 @@ import json
 import os
 from datetime import datetime
 
-from .adapters.console import ConsoleMessenger
-from .adapters.registry import build_messenger
+from .adapters.console import ConsoleMessenger, ConsoleVoiceCaller
+from .adapters.registry import build_messenger, build_voice
 from .calendar.local import LocalCalendar
 from .calendar.registry import build_calendar
 from .config import Config
@@ -81,6 +81,7 @@ def run_demo(path: str = SAMPLE) -> None:
         policy,
         ConsoleMessenger(echo=False),
         calendar=LocalCalendar(store, slot_minutes=policy.slot_minutes),
+        voice=ConsoleVoiceCaller(echo=False),
     )
 
     print("=" * 78)
@@ -117,6 +118,14 @@ def run_demo(path: str = SAMPLE) -> None:
         print(f"\n{moment:%H:%M}  clock tick - reminders, no-shows, follow-ups")
         show(engine.tick(moment))
 
+    for stamp in data["business"].get("demo_voice_ticks", []):
+        moment = datetime.fromisoformat(stamp)
+        print(
+            f"\n{moment:%a %d %b %H:%M}  nobody replied to the nudges, "
+            "so the agent rings them"
+        )
+        show(engine.tick(moment))
+
     print("\n" + "=" * 78)
     print("Owner summary")
     print("=" * 78)
@@ -143,14 +152,18 @@ def build_service(config: Config) -> Engine:
         open_hour=config.open_hour,
         close_hour=config.close_hour,
         quiet_hours=(config.quiet_hours_start, config.quiet_hours_end),
+        voice_escalation=config.voice_escalation,
+        whatsapp_window_hours=config.whatsapp_window_hours,
     )
     messenger = build_messenger(config)
+    voice = build_voice(config)
     calendar = build_calendar(config, store, slot_minutes=policy.slot_minutes)
     delivery = DeliveryService(
         store,
         messenger,
         base_delay_seconds=config.retry_base_delay_seconds,
         max_attempts=config.retry_max_attempts,
+        voice=voice,
     )
     return Engine(store, policy, messenger, delivery=delivery, calendar=calendar)
 

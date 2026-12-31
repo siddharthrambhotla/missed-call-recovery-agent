@@ -219,27 +219,79 @@ class BaseStore:
 
     # -- messages and the retry queue ----------------------------------------
     def queue_message(self, message: Outbound, direction: str = "outbound") -> int:
-        return self._insert_returning_id(
-            """INSERT INTO messages
-               (to_phone, channel, body, intent, at, customer_id, appointment_id,
-                provider_id, direction, status, attempts, next_attempt_at)
-               VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
-               RETURNING id""",
-            (
-                message.to_phone,
-                message.channel.value,
-                message.body,
-                message.intent,
-                to_iso(message.at),
-                message.customer_id,
-                message.appointment_id,
-                message.provider_id or None,
-                direction,
-                "queued" if direction == "outbound" else "received",
-                0,
-                to_iso(message.at) if direction == "outbound" else None,
-            ),
+        """Store an outbound message once.
+
+        The idempotency key is the guard: a retry, a duplicate webhook or two
+        workers ticking at the same second all compute the same key, and the
+        second caller gets the first caller's row back instead of a new send.
+        """
+        if message.idempotency_key:
+            existing = self._fetchone(
+                "SELECT id FROM messages WHERE idempotency_key = {p}",
+                (message.idempotency_key,),
+            )
+            if existing:
+                return int(existing["id"])
+        try:
+            return self._insert_returning_id(
+                """INSERT INTO messages
+                   (to_phone, channel, body, intent, at, customer_id, appointment_id,
+                    provider_id, direction, status, attempts, next_attempt_at,
+                    idempotency_key, channel_requested, outcome)
+                   VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p},
+                           {p}, {p}, {p})
+                   RETURNING id""",
+                (
+                    message.to_phone,
+                    message.channel.value,
+                    message.body,
+                    message.intent,
+                    to_iso(message.at),
+                    message.customer_id,
+                    message.appointment_id,
+                    message.provider_id or None,
+                    direction,
+                    "queued" if direction == "outbound" else "received",
+                    0,
+                    to_iso(message.at) if direction == "outbound" else None,
+                    message.idempotency_key or None,
+                    message.channel_requested or None,
+                    message.outcome or None,
+                ),
+            )
+        except Exception:
+            # Two writers raced on the same key. The row exists; return it.
+            existing = self._fetchone(
+                "SELECT id FROM messages WHERE idempotency_key = {p}",
+                (message.idempotency_key,),
+            )
+            if existing:
+                return int(existing["id"])
+            raise
+
+    def message_by_provider_id(self, provider_id: str) -> dict | None:
+        if not provider_id:
+            return None
+        return self._fetchone(
+            "SELECT * FROM messages WHERE provider_id = {p} ORDER BY id DESC LIMIT 1",
+            (provider_id,),
         )
+
+    def set_outcome(self, message_id: int, outcome: str) -> None:
+        self._execute(
+            "UPDATE messages SET outcome = {p} WHERE id = {p}", (outcome, message_id)
+        )
+
+    def last_inbound_at(self, phone: str) -> datetime | None:
+        """When this customer last wrote in, which is what the WhatsApp window turns on."""
+        row = self._fetchone(
+            """SELECT MAX(at) AS last_at FROM messages
+               WHERE to_phone = {p} AND direction = 'inbound'""",
+            (phone,),
+        )
+        if not row or not row["last_at"]:
+            return None
+        return from_iso(row["last_at"])
 
     def message_by_id(self, message_id: int) -> dict | None:
         return self._fetchone("SELECT * FROM messages WHERE id = {p}", (message_id,))

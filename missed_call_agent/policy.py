@@ -58,6 +58,16 @@ DEFAULT_TEMPLATES = {
         "Thanks {first_name} - we're closed right now but we've got your "
         "message and will pick it up when we open at {open_time}."
     ),
+    "voice_script": (
+        "Hello, this is {business} calling about your appointment. "
+        "We have not been able to reach you by message. "
+        "If you would still like {service} on {when}, call us back on this number "
+        "and we will keep the slot for you. Thank you."
+    ),
+    "voice_script_open": (
+        "Hello, this is {business}. We missed your call and could not reach you by "
+        "message. Call us back on this number and we will help you book. Thank you."
+    ),
 }
 
 
@@ -73,6 +83,12 @@ class Policy:
     open_hour: int = 10
     close_hour: int = 18
     quiet_hours: tuple[int, int] = (20, 8)
+    # WhatsApp only allows free text inside 24 hours of the customer's last
+    # message. Outside it the agent falls back to SMS rather than fail at runtime.
+    whatsapp_window_hours: int = 24
+    # A voice call after the last nudge, for the customer who ignores the texts.
+    voice_escalation: bool = True
+    voice_max_seconds: int = 45
     templates: dict = field(default_factory=lambda: dict(DEFAULT_TEMPLATES))
 
     # ---- message rendering -------------------------------------------------
